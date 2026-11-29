@@ -592,6 +592,12 @@ static void interp_step(void) {
         lv_point_t np; np.x = nx; np.y = ny;
         lv_area_t inv = glyph_bbox(ac.pos);
         area_union(inv, glyph_bbox(np));
+        if (ac.trail && !ac.trail->empty()) {                // the trail's connector ends at its newest point
+            const lv_point_t h = ac.trail->back();
+            const lv_coord_t pad = TRAIL_HEAD_W + 1;
+            const lv_area_t hb = { (lv_coord_t)(h.x - pad), (lv_coord_t)(h.y - pad), (lv_coord_t)(h.x + pad), (lv_coord_t)(h.y + pad) };
+            area_union(inv, hb);
+        }
         ac.pos = np;
         lv_obj_invalidate_area(s_acLayer, &inv);
     }
