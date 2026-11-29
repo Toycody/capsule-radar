@@ -7,6 +7,7 @@
 // xiaozhi-esp32, and a working Arduino_GFX port for this exact panel.
 
 #define BOARD_NAME          "ESP32-S3-Touch-AMOLED-1.75"
+#define BOARD_PX_PER_MM     10.49f          // 466 px across the 1.75" (44.5 mm) round panel: sizes trails in mm
 #define BOARD_PIO_ENV       "esp32-s3-amoled-175"   // used in the OTA hint printed at boot
 
 // ---------- Panel ----------

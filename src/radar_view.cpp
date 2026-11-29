@@ -12,6 +12,7 @@
 #include "coastline.h"
 #include "airports.h"
 #include "clock_face.h"
+#include "trail_path.h"
 #include <lvgl.h>
 #include "src/draw/sw/lv_draw_sw.h"    // lv_draw_sw_ctx_t: the cache renderer's draw context
 #include <math.h>
@@ -59,7 +60,6 @@
 // ---- sweep config: SWEEP_* live in config.h (shared with the compositor in display.cpp) ----
 
 // ---- aircraft / flow / orb config ----
-#define TRAIL_MAX         7
 #define TAP_RADIUS_PX     40    // generous finger-tap catch radius (picks the nearest glyph within it)
 #define FLOW_MAX          700
 #define INV_MERGE_PAD_PX  24                 // partial invalidation: merge areas this close (px)
@@ -90,7 +90,7 @@ static bool       s_airportsEnabled = true;
 static int        s_maxOnScreen     = 20;          // how many (nearest) aircraft to draw (web-configurable)
 static bool       s_bigText         = false;       // accessibility: bigger glyph labels (set before init)
 static int        s_units    = 0;           // scope altitude labels: 0 = ft · 1 = m (setUnits)
-static int        s_trailMax        = TRAIL_MAX;   // per-aircraft trail length (0 = off)
+static float      s_trailLenPx      = TRAIL_LONG_MM * BOARD_PX_PER_MM;   // per-aircraft trail length (0 = off)
 static int        s_flowMax         = FLOW_MAX;    // persistent flow-layer segments, count cap (0 = off)
 static int        s_flowGenMax      = 14;          // ...and an age cap in polls (~2 s each) so tracks fade out
 static lv_timer_t *s_timer    = nullptr;
@@ -148,6 +148,28 @@ struct FlowSeg { lv_point_t a, b; uint16_t gen; };   // gen = the poll it was la
 static std::deque<FlowSeg> s_flow;
 static uint16_t s_flowGen = 0;        // ++ each update(); flow segments fade out after s_flowGenMax polls
 
+// Trail points live in PSRAM on the device: a long trail holds a few dozen points per
+// aircraft, and internal RAM is kept for the TLS handshakes (see CLAUDE.md).
+template <typename T> struct TrailAlloc {
+    using value_type = T;
+    TrailAlloc() = default;
+    template <typename U> TrailAlloc(const TrailAlloc<U> &) {}
+    T *allocate(size_t n) {
+#if defined(ESP_PLATFORM)
+        void *p = heap_caps_malloc(n * sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!p) p = malloc(n * sizeof(T));
+#else
+        void *p = malloc(n * sizeof(T));
+#endif
+        if (!p) abort();
+        return static_cast<T *>(p);
+    }
+    void deallocate(T *p, size_t) { free(p); }
+};
+template <typename T, typename U> bool operator==(const TrailAlloc<T> &, const TrailAlloc<U> &) { return true; }
+template <typename T, typename U> bool operator!=(const TrailAlloc<T> &, const TrailAlloc<U> &) { return false; }
+using TrailVec = std::vector<lv_point_t, TrailAlloc<lv_point_t>>;
+
 struct AcDraw {
     lv_point_t pos;            // current (animated) screen position — what gets drawn
     lv_point_t from, to;       // smooth-motion glide endpoints (M4 interpolation)
@@ -163,13 +185,15 @@ struct AcDraw {
     bool       onGround;
     float      vsFpm, gsKt, distKm, bearingDeg;
     int        squawk;
-    const std::vector<lv_point_t> *trail;    // points into s_trailStore (null: no history)
+    const TrailVec *trail;                   // points into s_trailStore (null: no history)
 };
 static std::vector<AcDraw> s_acs;
 // Per-aircraft trail history in fixed slots keyed by hex (n <= ADSB_MAX_AIRCRAFT: no map
 // nodes or std::string keys to build and free on every poll; the per-poll AcDraw list points
 // at a slot instead of copying the vector). Slots never move.
-struct TrailSlot { char hex[8]; bool used; std::vector<lv_point_t> pts; };
+// pts holds positions the glyph has already left (trail_path.h); last is the newest target,
+// which also lays down the flow layer's segments.
+struct TrailSlot { char hex[8]; bool used; bool hasLast; lv_point_t last; TrailVec pts; };
 static TrailSlot s_trailStore[ADSB_MAX_AIRCRAFT];
 static TrailSlot *trail_slot(const char *hex) {
     TrailSlot *free = nullptr;
@@ -508,7 +532,7 @@ static int inv_merge(lv_area_t *a, int n) {
 }
 
 // Everything one drawn aircraft paints: the glyph with its selection/emergency rings
-// (glyph_bbox; Orb's waves add the 44 px box) and the trail polyline (2 px line). The
+// (glyph_bbox; Orb's waves add the 44 px box) and the stored trail (up to TRAIL_HEAD_W). The
 // labels sit inside glyph_bbox (x +12..+168, y -14..+26), so they need no box of their own.
 static void drawn_bounds(const AcDraw &ac, lv_area_t &a) {
     a = glyph_bbox(ac.pos);
@@ -526,7 +550,8 @@ static void drawn_bounds(const AcDraw &ac, lv_area_t &a) {
             if (p.x > t.x2) t.x2 = p.x;
             if (p.y > t.y2) t.y2 = p.y;
         }
-        t.x1 -= 2; t.y1 -= 2; t.x2 += 2; t.y2 += 2;
+        const lv_coord_t pad = TRAIL_HEAD_W + 1;   // widest trail line, anti-aliased
+        t.x1 -= pad; t.y1 -= pad; t.x2 += pad; t.y2 += pad;
         area_union(a, t);
     }
 }
@@ -567,6 +592,12 @@ static void interp_step(void) {
         lv_point_t np; np.x = nx; np.y = ny;
         lv_area_t inv = glyph_bbox(ac.pos);
         area_union(inv, glyph_bbox(np));
+        if (ac.trail && !ac.trail->empty()) {                // the trail's connector ends at its newest point
+            const lv_point_t h = ac.trail->back();
+            const lv_coord_t pad = TRAIL_HEAD_W + 1;
+            const lv_area_t hb = { (lv_coord_t)(h.x - pad), (lv_coord_t)(h.y - pad), (lv_coord_t)(h.x + pad), (lv_coord_t)(h.y + pad) };
+            area_union(inv, hb);
+        }
         ac.pos = np;
         lv_obj_invalidate_area(s_acLayer, &inv);
     }
@@ -651,18 +682,35 @@ static void sweep_timer_cb(lv_timer_t *t) {
 }
 
 // =============================== aircraft ====================================
+// The trail: a short connector from the glyph's tail (its centre on Orb, under the ball)
+// to the newest stored point at full strength, then TRAIL_*_MM of stored track fading out
+// (trail_path.h). The stored part does not move during the glide, so only the connector,
+// which stays inside glyph_bbox, changes between polls.
 static void draw_trail(lv_draw_ctx_t *d, const AcDraw &ac, lv_color_t col) {
-    const int n = ac.trail ? (int)ac.trail->size() : 0;
-    if (n < 2) return;
+    if (!ac.trail || ac.trail->empty() || s_trailLenPx <= 0.0f) return;
     lv_draw_line_dsc_t t;
     lv_draw_line_dsc_init(&t);
     t.color = col;
-    t.width = 2;
-    for (int i = 1; i < n; ++i) {
-        t.opa = dim(10 + 45 * i / n);
-        lv_point_t a = (*ac.trail)[i - 1], b = (*ac.trail)[i];
-        lv_draw_line(d, &t, &a, &b);
+
+    lv_point_t tail = ac.pos;
+    if (!orb()) {
+        const float th = ((ac.track != ac.track) ? 0.0f : ac.track) * (float)M_PI / 180.0f;
+        tail.x = (lv_coord_t)(ac.pos.x + (lv_coord_t)lroundf(-GY[2] * sinf(th)));
+        tail.y = (lv_coord_t)(ac.pos.y + (lv_coord_t)lroundf(GY[2] * cosf(th)));
     }
+    lv_point_t head = ac.trail->back();
+    if (trailpath::seg_len(tail, head) <= (float)TRAIL_CONNECT_MAX_PX) {
+        t.width = TRAIL_HEAD_W;
+        t.opa = dim(TRAIL_HEAD_OPA);
+        lv_draw_line(d, &t, &tail, &head);
+    }
+    trailpath::walk(*ac.trail, s_trailLenPx, TRAIL_PIECE_PX, [&](lv_point_t a, lv_point_t b, float f) {
+        const int opa = trailpath::fade_opa(f, TRAIL_HEAD_OPA, TRAIL_FADE_EXP);
+        if (opa < 4) return;
+        t.opa = dim(opa);
+        t.width = (lv_coord_t)trailpath::fade_width(f, TRAIL_HEAD_W, TRAIL_TAIL_W);
+        lv_draw_line(d, &t, &a, &b);
+    });
 }
 
 static void draw_ball(lv_draw_ctx_t *d, const AcDraw &ac) {
@@ -1014,18 +1062,20 @@ void setAirportsEnabled(bool on) {
 }
 bool airportsEnabled() { return s_airportsEnabled; }
 
-// 0 = off, 1 = short, 2 = medium (default), 3 = long. Controls both the per-aircraft
+// 0 = off, 1 = short, 2 = medium, 3 = long (TRAIL_*_MM). Controls both the per-aircraft
 // trail and the persistent flow layer (the long-lived "where everything has been" tracks).
 void setTrailLength(int level) {
     switch (level) {
-        case 0: s_trailMax = 0;  s_flowMax = 0;    s_flowGenMax = 0;  break;
-        case 1: s_trailMax = 3;  s_flowMax = 150;  s_flowGenMax = 8;  break;   // ~16 s
-        case 3: s_trailMax = 12; s_flowMax = 1500; s_flowGenMax = 30; break;   // ~60 s
-        default: s_trailMax = 7; s_flowMax = 700;  s_flowGenMax = 14; break;   // ~28 s
+        case 0: s_trailLenPx = 0.0f;                             s_flowMax = 0;    s_flowGenMax = 0;  break;
+        case 1: s_trailLenPx = TRAIL_SHORT_MM * BOARD_PX_PER_MM; s_flowMax = 150;  s_flowGenMax = 8;  break;   // ~16 s
+        case 3: s_trailLenPx = TRAIL_LONG_MM * BOARD_PX_PER_MM;  s_flowMax = 1500; s_flowGenMax = 30; break;   // ~60 s
+        default: s_trailLenPx = TRAIL_MED_MM * BOARD_PX_PER_MM;  s_flowMax = 700;  s_flowGenMax = 14; break;   // ~28 s
     }
+    // a shorter setting takes effect now, not after each trail has grown past it
+    for (TrailSlot &t : s_trailStore) trailpath::trim(t.pts, s_trailLenPx, TRAIL_PTS_MAX);
     if (s_flowMax == 0) {
         s_flow.clear();
-        for (TrailSlot &t : s_trailStore) { t.used = false; t.hex[0] = 0; t.pts.clear(); }
+        for (TrailSlot &t : s_trailStore) { t.used = false; t.hasLast = false; t.hex[0] = 0; t.pts.clear(); }
     } else while ((int)s_flow.size() > s_flowMax) s_flow.pop_front();
     cache_full_rerender();                          // repaint the flow layer at the new length
     if (s_acLayer) lv_obj_invalidate(s_acLayer);
@@ -1057,7 +1107,7 @@ void init(void *lv_parent) {
     s_cx = SCREEN_CX;
     s_cy = SCREEN_CY;
     s_acs.clear();
-    for (TrailSlot &t : s_trailStore) { t.used = false; t.hex[0] = 0; t.pts.clear(); }
+    for (TrailSlot &t : s_trailStore) { t.used = false; t.hasLast = false; t.hex[0] = 0; t.pts.clear(); }
     s_flow.clear();
     s_selHex.clear();
 
@@ -1153,7 +1203,7 @@ void update(const std::vector<Aircraft> &aircraft, const RadarSettings &s) {
         if (!firstFix) {
             // Scope scale/center changed: old trails were plotted at the previous
             // projection and would be wrong now — drop them and clear the flow layer.
-            for (TrailSlot &t : s_trailStore) { t.used = false; t.hex[0] = 0; t.pts.clear(); }
+            for (TrailSlot &t : s_trailStore) { t.used = false; t.hasLast = false; t.hex[0] = 0; t.pts.clear(); }
             s_flow.clear();
             fullLayer = true;               // every glyph jumps: repaint the whole aircraft layer
         }
@@ -1222,23 +1272,23 @@ void update(const std::vector<Aircraft> &aircraft, const RadarSettings &s) {
             TrailSlot *slot = trail_slot(ac.hex.c_str());
             if (slot) {
                 if (!slot->used) { slot->used = true; snprintf(slot->hex, sizeof(slot->hex), "%s", ac.hex.c_str()); }
-                std::vector<lv_point_t> &hist = slot->pts;
-                const bool moved = hist.empty() ||
-                                   abs((int)hist.back().x - (int)target.x) > 0 ||
-                                   abs((int)hist.back().y - (int)target.y) > 0;
+                TrailVec &hist = slot->pts;
+                const bool moved = !slot->hasLast ||
+                                   slot->last.x != target.x || slot->last.y != target.y;
                 if (moved) {
-                    if (s_flowMax > 0 && !hist.empty()) {
-                        FlowSeg seg = { hist.back(), target, s_flowGen };
+                    if (s_flowMax > 0 && slot->hasLast) {
+                        FlowSeg seg = { slot->last, target, s_flowGen };
                         s_flow.push_back(seg);
                         while ((int)s_flow.size() > s_flowMax) { addFlowRect(s_flow.front()); s_flow.pop_front(); }
                         addFlowRect(seg);
                     }
-                    if (s_trailMax > 0) {
-                        hist.push_back(target);
-                        while ((int)hist.size() > s_trailMax) hist.erase(hist.begin());
-                    } else {
-                        hist.clear();
-                    }
+                    // The trail keeps where the glyph has been, not where it is gliding to:
+                    // the previous target goes in, the new one waits for the next poll.
+                    if (s_trailLenPx > 0.0f && slot->hasLast)
+                        trailpath::add_point(hist, slot->last, TRAIL_MIN_STEP_PX);
+                    trailpath::trim(hist, s_trailLenPx, TRAIL_PTS_MAX);
+                    slot->last = target;
+                    slot->hasLast = true;
                 }
                 d.trail = &hist;
             }
@@ -1251,7 +1301,7 @@ void update(const std::vector<Aircraft> &aircraft, const RadarSettings &s) {
         bool present = false;
         for (const Aircraft &ac : aircraft)
             if (strcmp(ac.hex.c_str(), t.hex) == 0) { present = true; break; }
-        if (!present) { t.used = false; t.hex[0] = 0; t.pts.clear(); }
+        if (!present) { t.used = false; t.hasLast = false; t.hex[0] = 0; t.pts.clear(); }
     }
     if (!s_selHex.empty()) {
         bool selPresent = false;

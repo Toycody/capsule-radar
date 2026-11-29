@@ -2,6 +2,7 @@
 // ---------------------------------------------------------------------------
 //  Waveshare ESP32-S3-Touch-LCD-2.1 : ST7701 480x480 IPS, 16-bit RGB parallel.
 #define BOARD_NAME          "ESP32-S3-Touch-LCD-2.1"
+#define BOARD_PX_PER_MM     9.00f          // 480 px across the 2.1" (53.3 mm) round panel: sizes trails in mm
 #define BOARD_PIO_ENV       "esp32-s3-lcd-21"
 //  Pins/timings are from Waveshare's own Arduino demo (LVGL_Arduino):
 //    files.waveshare.com/wiki/ESP32-S3-Touch-LCD-2.1/ESP32-S3-Touch-LCD-2.1-Code.zip

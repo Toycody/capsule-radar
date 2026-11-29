@@ -30,6 +30,7 @@
 #include "rtc_pcf85063.h"            // PCF85063 RTC (offline clock + date)
 #include "audio.h"                   // ES8311 alert pings
 #include "alert_memory.h"            // which aircraft the alerts have seen, and when
+#include "wifi_roam.h"               // saved networks + the join / setup-hotspot cycle
 #include <string>
 #include <WiFiManager.h>             // captive portal
 #include <Preferences.h>            // NVS (persist theme/settings)
@@ -62,6 +63,9 @@ static volatile bool         g_acDirty = false; // set when a new snapshot is re
 static AdsbClient            g_adsb;
 static RadarSettings         g_settings;
 static WiFiManager           g_wm;
+static WifiNetList           g_nets;                                 // saved WiFi networks, tried in this order (NVS)
+static WifiRoam              g_roam;                                 // join / setup-hotspot cycle (wifi_roam.h)
+static bool                  g_apOpen = false;                       // the setup hotspot (WiFiManager portal) is up
 static int                   g_brightnessDay = BRIGHTNESS_DEFAULT;   // user brightness (web/NVS)
 static int                   g_volume = 60;                          // alert volume 0..100 (web/NVS)
 static bool                  g_muted  = false;                       // mute alert pings
@@ -78,11 +82,10 @@ static bool                  g_hideGround   = false;                 // skip on-
 static int                   g_minAltFt     = 0;                     // only show aircraft above this altitude, ft (0 = off) (web/NVS)
 static int                   g_maxAltFt     = 0;                     // only show aircraft below this altitude, ft (0 = off) (web/NVS)
 static int                   g_lastView     = 0;                     // last active view (0 radar/1 list/2 stats/3 weather) (NVS)
-static bool                  g_bootedIntoPortal = false;             // saved WiFi absent at boot (e.g. car hotspot not up yet)
 static bool                  g_milOnly      = false;                 // only show military-flagged aircraft (web/NVS)
 static int                   g_rotation = 0;                         // clockwise display rotation, 0..359° (web/NVS)
 static bool                  g_useGps = false;                       // auto-set home from the LC76G GPS (-G variant) (web/NVS)
-static int                   g_trailLen = 2;                         // aircraft trails 0=off 1=short 2=med 3=long (web/NVS)
+static int                   g_trailLen = 3;                         // aircraft trails 0=off 1=short 2=med 3=long (web/NVS)
 static int                   g_maxAc = 20;                           // max aircraft drawn on the scope (web/NVS)
 static bool                  g_bigText = false;                      // accessibility: large fonts (web/NVS, applied at boot)
 static volatile bool         g_onBattery = false;                    // discharging (set on core 1, read on core 0)
@@ -101,6 +104,40 @@ static String                g_tz = TZ_STR;                          // POSIX ti
 static volatile bool         g_weatherDirty = false;
 static volatile bool         g_wxRadarDirty = false;
 static volatile bool         g_cloudImageDirty = false;
+
+// ---- saved WiFi networks: NVS namespace "wifinets" (n, s0..s4, p0..p4) ----
+#define WIFI_AP_NAME "CapsuleRadar-Setup"
+static void wifi_nets_load() {
+    Preferences p;
+    p.begin("wifinets", true);
+    const int n = p.getInt("n", 0);
+    g_nets = WifiNetList();
+    for (int i = 0; i < n && i < WIFI_MAX_NETS; ++i) {
+        char k[4];
+        snprintf(k, sizeof(k), "s%d", i);
+        const String ssid = p.getString(k, "");
+        snprintf(k, sizeof(k), "p%d", i);
+        const String pass = p.getString(k, "");
+        g_nets.upsert(ssid.c_str(), pass.c_str());
+    }
+    p.end();
+}
+static void wifi_nets_save() {
+    Preferences p;
+    p.begin("wifinets", false);
+    p.clear();
+    p.putBool("mig", true);         // the pre-list network has been carried over (or reset)
+    p.putInt("n", g_nets.count);
+    for (int i = 0; i < g_nets.count; ++i) {
+        char k[4];
+        snprintf(k, sizeof(k), "s%d", i);
+        p.putString(k, g_nets.net[i].ssid);
+        snprintf(k, sizeof(k), "p%d", i);
+        p.putString(k, g_nets.net[i].pass);
+    }
+    p.end();
+    g_roam.setSavedCount(g_nets.count);
+}
 
 // Web-selectable time zones (label + POSIX TZ). The <option> value is the index; the save
 // handler maps it back to the POSIX string stored in NVS and used by configTzTime at boot.
@@ -314,7 +351,7 @@ static void loadSettings() {
     g_alertMode        = constrain(p.getInt("alertmode", 2), 0, 3);
     g_proximityKm      = p.getFloat("proxkm", 0.0f);
     g_useGps           = p.getBool("usegps", false);
-    g_trailLen         = p.getInt("traillen", 2);
+    g_trailLen         = p.getInt("traillen", 3);
     g_maxAc            = p.getInt("maxac", 20);
     g_idleDimMs        = p.getUInt("idledim", IDLE_DIM_MS);
     g_fdSleep          = p.getBool("fdsleep", true);
@@ -539,6 +576,74 @@ static bool refuseUnlessPageFetch() {
 #define SOUND_HIDE " hidden"
 #endif
 
+// ---- saved networks on the settings page ----
+// SSIDs are user input: escape them for HTML text and quoted attribute values.
+static String htmlEsc(const char *in) {
+    String o;
+    for (const char *c = in; *c; ++c) {
+        switch (*c) {
+            case '&':  o += "&amp;";  break;
+            case '<':  o += "&lt;";   break;
+            case '>':  o += "&gt;";   break;
+            case '"':  o += "&quot;"; break;
+            case '\'': o += "&#39;";  break;
+            default:   o += *c;
+        }
+    }
+    return o;
+}
+static String wifiNetsHtml() {
+    String h = "<p style='color:#9affc8;font-size:13px;margin:0 0 4px'>Saved networks, tried in this order. "
+               "With none in range, the setup hotspot opens after 90 s.</p>";
+    const String cur = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : String();
+    if (g_nets.count == 0) h += "<p style='color:#6f8c7d;font-size:13px'>None saved.</p>";
+    for (int i = 0; i < g_nets.count; ++i) {
+        const String e = htmlEsc(g_nets.net[i].ssid);
+        h += "<form method=POST action=/wififorget style='display:flex;align-items:center;gap:8px;margin:6px 0' "
+             "onsubmit=\"return confirm('Forget this network?')\">"
+             "<span style='flex:1;overflow:hidden;text-overflow:ellipsis'>";
+        h += e;
+        if (cur.length() && cur == g_nets.net[i].ssid) h += " <span style='color:#6f8c7d;font-size:12px'>(connected)</span>";
+        h += "</span><input type=hidden name=s value='";
+        h += e;
+        h += "'><button class=sec style='width:auto;margin:0;padding:6px 12px;font-size:13px'>Forget</button></form>";
+    }
+    if (g_nets.count < WIFI_MAX_NETS)
+        h += "<form method=POST action=/wifiadd><label>Add a network</label>"
+             "<input name=s maxlength=32 placeholder='Network name' autocomplete=off required>"
+             "<input name=p type=password maxlength=64 placeholder='Password (blank if open)' style='margin-top:8px' autocomplete=new-password>"
+             "<button class=sec>Add network</button></form>";
+    return h;
+}
+
+static void handleWifiAdd() {
+    if (refuseIfCrossSite()) return;
+    const String ssid = g_web.arg("s"), pass = g_web.arg("p");
+    const bool ok = (pass.length() == 0 || pass.length() >= 8) && g_nets.upsert(ssid.c_str(), pass.c_str()) >= 0;
+    if (ok) {
+        wifi_nets_save();
+        Serial.printf("[wifi] added network '%s' (%d saved)\n", ssid.c_str(), g_nets.count);
+        g_web.sendHeader("Location", "/");
+        g_web.send(303);
+        return;
+    }
+    g_web.send(400, "text/html",
+        "<body style='background:#06100a;color:#ffb23c;font-family:sans-serif;padding:24px'>"
+        "Not added: the network name must be 1-32 characters and the password blank (open network) "
+        "or 8-64 characters. <a href='/' style='color:#1dff86'>Back to settings</a></body>");
+}
+
+static void handleWifiForget() {
+    if (refuseIfCrossSite()) return;
+    const String ssid = g_web.arg("s");
+    if (g_nets.remove(g_nets.find(ssid.c_str()))) {
+        wifi_nets_save();
+        Serial.printf("[wifi] forgot network '%s' (%d saved)\n", ssid.c_str(), g_nets.count);
+    }
+    g_web.sendHeader("Location", "/");
+    g_web.send(303);
+}
+
 static void handleRoot() {
     const int th = radar::theme();
     // The page's own list (WEB_RANGE_KM, config.h) ends at 150 km: it once offered 250,
@@ -675,9 +780,10 @@ static void handleRoot() {
     }
     // 16 KB: the page outgrew 10 KB (~10.3 KB with the GPS row), and snprintf silently cut
     // off the closing </script>, so none of the live-setting handlers existed in the browser.
-    static const size_t BUFSZ = 16384;
+    static const size_t BUFSZ = 24576;   // + the saved-networks list
     static char *buf = (char *)ps_malloc(BUFSZ);   // PSRAM: keep this big page buffer off the scarce
     if (!buf) return;                              //   internal heap (the contiguous RAM mbedTLS needs)
+    const String netHtml = wifiNetsHtml();
     const int len = snprintf(buf, BUFSZ,
         "<!DOCTYPE html><html><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -745,9 +851,9 @@ static void handleRoot() {
         "<label>Alert on</label><select onchange='al(this.value)'>%s</select>"
         "<label>Proximity alert</label><select onchange='px(this.value)'>%s</select>"
         "<button type=button class=sec onclick='t()'>Test ping</button></div>"
-        "<div class=card><div class=t>Network</div>"
-        "<p style='color:#9affc8;font-size:13px;margin:0 0 4px'>Forget the saved WiFi and reopen the setup portal.</p>"
-        "<form method=POST action=/wifi onsubmit=\"return confirm('Forget the saved WiFi and reopen the setup portal?')\"><button class=w>Reset WiFi</button></form></div>"
+        "<div class=card><div class=t>Network</div>%s"
+        "<p style='color:#9affc8;font-size:13px;margin:14px 0 4px'>Forget every saved network and open the setup hotspot.</p>"
+        "<form method=POST action=/wifi onsubmit=\"return confirm('Forget every saved network and open the setup hotspot?')\"><button class=w>Reset WiFi</button></form></div>"
         "<p class=ft>Reach me at <code>capsuleradar.local</code> &middot; <a href=/update style='color:#9affc8'>Firmware update</a> &middot; v" FW_VERSION "</p>"
         "<script>"
         "var C=[%.5f,%.5f];var MAP=L.map('map').setView(C,10);"
@@ -801,7 +907,7 @@ static void handleRoot() {
         g_brightnessDay, iopts.c_str(), g_clockOn ? "checked" : "", g_fdSleep ? "checked" : "", g_showSweep ? "checked" : "",
         g_showAirports ? "checked" : "", g_hideGround ? "checked" : "", maopts.c_str(), mbopts.c_str(), g_milOnly ? "checked" : "",
         tlopts.c_str(), mxopts.c_str(), g_bigText ? "checked" : "", g_rotation, uopts.c_str(), tuopts.c_str(),
-        g_volume, g_muted ? "checked" : "", aopts.c_str(), popts.c_str(),
+        g_volume, g_muted ? "checked" : "", aopts.c_str(), popts.c_str(), netHtml.c_str(),
         g_settings.homeLat, g_settings.homeLon, (g_tz == TZ_STR ? 0 : 1));
     if (len >= (int)BUFSZ)   // truncated page = broken <script>; make it loud, not silent
         Serial.printf("[web] config page truncated: %d bytes > %u buffer\n", len, (unsigned)BUFSZ);
@@ -858,7 +964,7 @@ static void handleWifi() {
     g_web.send(200, "text/html",
         "<title>Capsule Radar - WiFi reset</title>"
         "<body style='background:#06100a;color:#ffb23c;font-family:sans-serif;padding:24px'>"
-        "WiFi reset. Join the <b>CapsuleRadar-Setup</b> WiFi network to set it up again; the setup "
+        "WiFi reset. Join the <b>" WIFI_AP_NAME "</b> WiFi network to set it up again; the setup "
         "page usually opens by itself, or go to <a href=http://192.168.4.1/ style='color:#9affc8'>"
         "192.168.4.1</a>. Once it's back on your network, the radar is at "
         "<a href=http://capsuleradar.local/ style='color:#9affc8'>capsuleradar.local</a>."
@@ -872,6 +978,8 @@ static void handleWifi() {
     g_wm.resetSettings();           // best-effort driver-level erase first...
     WiFi.disconnect(false, true);   // ...keep WiFi up so the erase can actually run
     delay(100);
+    g_nets = WifiNetList();         // forget every saved network (wifi_nets_save keeps the
+    wifi_nets_save();               // migration flag, so the erased driver copy is not re-added)
     nvs_handle_t h;                 // ...then the guaranteed path: wipe the driver's namespace
     if (nvs_open("nvs.net80211", NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_all(h);
@@ -1268,6 +1376,89 @@ static void wifi_prefer_strongest_ap() {
         Serial.println("[wifi] saved network set to join the strongest access point");
 }
 
+// The network saved by the previous firmware lives only in the WiFi driver's own config.
+// Copy it into the list once, so an OTA update keeps the device on its network.
+static void wifi_carry_over_driver_net() {
+    Preferences p;
+    p.begin("wifinets", true);
+    const bool done = p.getBool("mig", false);
+    p.end();
+    if (done) return;
+    wifi_config_t conf;
+    char ssid[WIFI_SSID_MAX + 1] = {0}, pass[WIFI_PASS_MAX + 1] = {0};
+    if (!(WiFi.getMode() != WIFI_MODE_NULL && esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK)) {
+        Serial.println("[wifi] could not read the driver's saved network; will try again next boot");
+        return;                     // flag left unset, so the next boot tries again
+    }
+    memcpy(ssid, conf.sta.ssid, WIFI_SSID_MAX);
+    memcpy(pass, conf.sta.password, WIFI_PASS_MAX);
+    if (ssid[0] && g_nets.find(ssid) < 0 && g_nets.upsert(ssid, pass) >= 0)
+        Serial.printf("[wifi] carried over the saved network '%s'\n", ssid);
+    wifi_nets_save();               // sets the flag (also when the driver had nothing saved)
+}
+
+// ---- WiFi: run the join / setup-hotspot cycle (wifi_roam.h) ----
+// lwIP gives a port-80 connection to the OLDEST listener, and the config page's server is
+// already up when the hotspot opens, so it is stopped while the portal runs.
+static bool g_hotspotUsed = false;  // the hotspot has been open this boot
+static void wifi_join(int i) {
+    if (i < 0 || i >= g_nets.count) return;
+    Serial.printf("[wifi] joining '%s'\n", g_nets.net[i].ssid);
+    WiFi.begin(g_nets.net[i].ssid, g_nets.net[i].pass[0] ? g_nets.net[i].pass : nullptr);
+}
+static void wifi_open_ap() {
+    WiFi.scanDelete();
+    g_web.stop();
+    g_wm.startConfigPortal(WIFI_AP_NAME);      // non-blocking: returns at once, g_wm.process() serves it
+    g_apOpen = true;
+    g_hotspotUsed = true;
+    Serial.println("[wifi] no saved network in range -> setup hotspot '" WIFI_AP_NAME "' open");
+}
+static void wifi_close_ap() {
+    g_wm.stopConfigPortal();
+    WiFi.mode(WIFI_STA);
+    g_apOpen = false;
+    g_web.begin();
+    Serial.println("[wifi] setup hotspot closed -> looking for saved networks");
+}
+static void wifi_service() {
+    const uint32_t now = millis();
+    if (g_roam.scanning()) {
+        const int16_t n = WiFi.scanComplete();
+        if (n != WIFI_SCAN_RUNNING) {
+            int best = -1;
+            if (n > 0)
+                best = g_nets.pick([n](const char *ssid) {
+                    for (int i = 0; i < n; ++i) if (WiFi.SSID(i) == ssid) return true;
+                    return false;
+                });
+            WiFi.scanDelete();
+            if (g_roam.onScan(now, best) == WifiRoam::CONNECT) wifi_join(g_roam.target());
+        }
+    }
+    const bool sta = (WiFi.status() == WL_CONNECTED);
+    const WifiRoam::Phase before = g_roam.phase();
+    switch (g_roam.tick(now, sta, g_apOpen ? WiFi.softAPgetStationNum() : 0)) {
+        case WifiRoam::SCAN:
+            if (!sta) WiFi.disconnect(false, false);   // a pending join makes the scan fail
+            WiFi.scanNetworks(true, false);            // async; collected above
+            break;
+        case WifiRoam::CONNECT:
+        case WifiRoam::RECONNECT:
+            wifi_join(g_roam.target());
+            break;
+        case WifiRoam::OPEN_AP:  wifi_open_ap();  break;
+        case WifiRoam::CLOSE_AP: wifi_close_ap(); break;
+        case WifiRoam::NONE:     break;
+    }
+    if (before != WifiRoam::CONNECTED && g_roam.phase() == WifiRoam::CONNECTED) {
+        Serial.printf("[wifi] connected to '%s'\n", WiFi.SSID().c_str());
+        // After the hotspot has run, restart for a clean web/mDNS start, as after a new
+        // network is saved; the network is found on the first scan after the reboot.
+        if (g_hotspotUsed && !g_rebootAtMs) g_rebootAtMs = millis() + 800;
+    }
+}
+
 void setup() {
     Serial.begin(115200);
     delay(200);
@@ -1388,17 +1579,25 @@ void setup() {
     // After the portal saves new credentials, reboot for a clean start: WiFiManager's
     // own port-80 server (and mDNS) don't cleanly hand over to our web server / STA
     // interface in non-blocking mode, so the config page is flaky until a fresh boot.
+    // A network entered on the setup hotspot joins the saved list. Break-after-config: it is
+    // saved even when the test join fails (the car's hotspot added while at home).
+    g_wm.setBreakAfterConfig(true);
     g_wm.setSaveConfigCallback([]() {
+        const String ssid = g_wm.getWiFiSSID(true), pass = g_wm.getWiFiPass(true);
+        if (g_nets.upsert(ssid.c_str(), pass.c_str()) >= 0) {
+            wifi_nets_save();
+            Serial.printf("[wifi] saved network '%s' (%d saved)\n", ssid.c_str(), g_nets.count);
+        }
         Serial.println("[wifi] new credentials saved -> rebooting for a clean web/mDNS start");
         g_rebootAtMs = millis() + 2500;   // let the portal deliver its 'saved' page first
     });
     wifi_prefer_strongest_ap();
-    if (g_wm.autoConnect("CapsuleRadar-Setup")) {
-        Serial.println("[wifi] connected");
-    } else {
-        Serial.println("[wifi] config portal open - join 'CapsuleRadar-Setup' to set WiFi; UI stays live");
-        g_bootedIntoPortal = true;   // saved WiFi may just not be up yet (car hotspot) -> loop() retries it
-    }
+    wifi_nets_load();
+    wifi_carry_over_driver_net();
+    WiFi.persistent(false);            // joining a saved network must not rewrite the driver's flash config
+    WiFi.setAutoReconnect(true);
+    g_roam.begin(millis(), g_nets.count);
+    Serial.printf("[wifi] %d saved network(s); looking for them (hotspot after 90 s)\n", g_nets.count);
 
     // --- OTA ---------------------------------------------------------------
     // ArduinoOTA is started from loop() once WiFi connects (see otaUp there).
@@ -1413,6 +1612,8 @@ void setup() {
 
     // configuration web page (http://capsuleradar.local/)
     g_web.on("/", handleRoot);
+    g_web.on("/wifiadd", HTTP_POST, handleWifiAdd);
+    g_web.on("/wififorget", HTTP_POST, handleWifiForget);
     g_web.on("/save", HTTP_POST, handleSave);
     g_web.on("/wifi", HTTP_POST, handleWifi);
     g_web.on("/bright", handleBright);
@@ -1501,21 +1702,8 @@ static void loop_pass() {
         battery_power_off();
     }
 
-    // Car use: the saved WiFi often appears 30-60 s AFTER boot (vehicle hotspot). If we booted
-    // into the portal despite having saved credentials, keep retrying them in the background;
-    // once the network shows up, reboot for a clean start (same rationale as the post-config
-    // reboot: WiFiManager's portal server doesn't hand port 80 / mDNS over cleanly).
-    if (g_bootedIntoPortal && !g_rebootAtMs) {
-        static uint32_t lastRetry = 0;
-        if (WiFi.status() == WL_CONNECTED) {
-            Serial.println("[wifi] saved network appeared -> restarting for a clean start");
-            g_rebootAtMs = millis() + 800;
-        } else if (millis() - lastRetry > 20000UL && g_wm.getWiFiIsSaved()) {
-            lastRetry = millis();
-            Serial.println("[wifi] retrying saved network in the background...");
-            WiFi.begin();                     // uses the stored credentials
-        }
-    }
+    // WiFi: saved networks, the setup hotspot and the lock after a drop (wifi_service above)
+    if (!g_rebootAtMs) wifi_service();
 
     // OTA: set up once WiFi is up, then service it every loop (flash over the air)
     static bool otaUp = false;
