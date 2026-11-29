@@ -63,6 +63,19 @@ static const float WEB_RANGE_KM[]   = {10.0f, 15.0f, 25.0f, 30.0f, 50.0f, 100.0f
 #define PULSE_D_MAX         54
 #define PULSE_W             2              // ring width (px)
 #define PULSE_OPA           220            // ring opacity at the start (fades to 0)
+// aircraft trails (radar_view.cpp, geometry in trail_path.h): a fixed physical length behind
+// the glyph's tail, heavy at the icon and fading to nothing. Sized in mm via BOARD_PX_PER_MM.
+#define TRAIL_SHORT_MM      2.0f
+#define TRAIL_MED_MM        5.0f
+#define TRAIL_LONG_MM       10.0f
+#define TRAIL_MIN_STEP_PX   3.0f           // store a new trail point once the glyph has moved this far
+#define TRAIL_PTS_MAX       48             // hard cap on stored points per aircraft
+#define TRAIL_PIECE_PX      5.0f           // the fade is drawn in pieces this long
+#define TRAIL_HEAD_OPA      230            // opacity right behind the icon...
+#define TRAIL_FADE_EXP      1.6f           // ...falling along this power curve to 0 at the end
+#define TRAIL_HEAD_W        3              // line width behind the icon...
+#define TRAIL_TAIL_W        1              // ...thinning to this at the end
+#define TRAIL_CONNECT_MAX_PX 24            // join the icon's tail to the stored trail only within this
 #define LV_COLOR_DEPTH_BITS 16
 // LCD_COL_OFFSET / LCD_ROW_OFFSET / LCD_QSPI_HZ are panel-specific -> board header.
 #define BRIGHTNESS_DEFAULT  200            // 0..255, panel brightness via cmd 0x51
@@ -202,6 +215,10 @@ static const float WEB_RANGE_KM[]   = {10.0f, 15.0f, 25.0f, 30.0f, 50.0f, 100.0f
 // Safety net: catches a board header that still has placeholder pins in it.
 #if (PIN_LCD_SCLK < 0) || (PIN_I2C_SDA < 0)
 #  error "board header: QSPI/I2C pins are placeholders (-1). Fill in the real values."
+#endif
+
+#ifndef BOARD_PX_PER_MM
+#define BOARD_PX_PER_MM 10.49f              // panel pixel density, for sizes given in mm
 #endif
 
 #ifndef ADSB_TASK_STACK_BYTES

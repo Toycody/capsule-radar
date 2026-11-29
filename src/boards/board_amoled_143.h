@@ -15,6 +15,7 @@
 // (it lists an I2C SCL of GPIO49, which does not exist on an ESP32-S3).
 
 #define BOARD_NAME          "ESP32-S3-Touch-AMOLED-1.43"
+#define BOARD_PX_PER_MM     12.83f          // 466 px across the 1.43" (36.3 mm) round panel: sizes trails in mm
 #define BOARD_PIO_ENV       "esp32-s3-amoled-143"   // used in the OTA hint printed at boot
 
 // ---------- Panel ----------
