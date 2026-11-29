@@ -41,6 +41,7 @@ run clock_face -Isrc tests/clock_face_test.cpp
 run text_ascii -Isrc tests/text_ascii_test.cpp
 run alert_memory -Isrc tests/alert_memory_test.cpp
 run trail_path -Isrc tests/trail_path_test.cpp
+run wifi_roam -Isrc tests/wifi_roam_test.cpp
 
 if [ -d "$AJ" ]; then
     run adsb_json_stream -Itests/stubs -I"$AJ" \
